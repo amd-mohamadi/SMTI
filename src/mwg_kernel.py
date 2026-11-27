@@ -178,7 +178,9 @@ def build_mwg_parameter_update_fn(
 
         if block_acc_arr is not None:
             block_acceptance_rate = {
-                block.name: jnp.mean(block_acc_arr[i])
+                # Under SMC the array is (particles, steps, blocks), so the block
+                # axis is the last one.
+                block.name: jnp.mean(block_acc_arr[..., i])
                 for i, block in enumerate(blocks)
             }
         else:

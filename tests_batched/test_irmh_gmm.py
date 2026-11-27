@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
@@ -21,8 +22,12 @@ from src.irmh_kernel import (
     sample_gmm,
     unpack_vector,
 )
-from src.mwg_kernel import default_mwg_blocks, default_inner_steps
-from src.blockwise_rmh import RMHBlock
+from src.mwg_kernel import (
+    build_mwg_parameter_update_fn,
+    default_inner_steps,
+    default_mwg_blocks,
+)
+from src.blockwise_rmh import RMHBlock, build_blockwise_scale_overrides
 import blackjax.mcmc.random_walk as blackjax_rw
 
 
@@ -223,6 +228,44 @@ def test_hybrid_step_composes():
     assert 0.0 <= float(info.irmh_acceptance_rate) <= 1.0
 
 
+def test_mwg_scale_update_reads_block_axis():
+    """Under SMC, acceptance is (particles, steps, blocks), with blocks last."""
+    fields = ["gamma", "delta", "kappa", "h", "sigma"]
+    blocks = default_mwg_blocks(dc=False, has_ar=False)
+    stds = {n: jnp.asarray(1.0) for n in fields}
+    n_particles, n_steps = 40, 5
+    state = SimpleNamespace(
+        particles={
+            n: random.normal(random.PRNGKey(i), (n_particles,))
+            for i, n in enumerate(fields)
+        }
+    )
+    # Every move of the first block is accepted and none of the second.
+    acceptance = jnp.stack(
+        [jnp.ones((n_particles, n_steps)), jnp.zeros((n_particles, n_steps))], axis=-1
+    )
+    info = SimpleNamespace(update_info=SimpleNamespace(block_acceptance_rates=acceptance))
+
+    update = build_mwg_parameter_update_fn(
+        blocks=blocks, field_names=fields, initial_stds=stds
+    )
+    scales = update(random.PRNGKey(0), state, info)
+
+    expected = build_blockwise_scale_overrides(
+        blocks=blocks,
+        initial_stds=stds,
+        current_stds={n: jnp.std(state.particles[n]) for n in fields},
+        block_acceptance_rate={"source_type": 1.0, "mechanism": 0.0},
+        target_acceptance_by_block={"source_type": 0.234, "mechanism": 0.234},
+        adaptation_rate=1.5,
+        min_ratio=0.1,
+    )
+    for name in ("source_type", "mechanism"):
+        np.testing.assert_allclose(
+            np.asarray(scales[name]).item(), np.asarray(expected[name]).item(), rtol=1e-5
+        )
+
+
 if __name__ == "__main__":
     test_fit_diag_gmm_two_blobs()
     print("fit OK")
@@ -238,4 +281,6 @@ if __name__ == "__main__":
     print("realized acceptance OK")
     test_hybrid_step_composes()
     print("hybrid OK")
+    test_mwg_scale_update_reads_block_axis()
+    print("block axis OK")
     print("ALL PASS")
