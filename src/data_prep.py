@@ -40,6 +40,49 @@ def location_sample_rng(
     return np.random.default_rng(np.random.SeedSequence(entropy))
 
 
+def _fold_spherical_angles(
+    az_deg: np.ndarray,
+    to_deg: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Wrap (azimuth, takeoff) into [0, 360) x [0, 180] smoothly across poles.
+
+    Take-off angles crossing the 0/180 poles (mod-360 > 180) fold back into
+    [0, 180] AND flip azimuth by +180 deg so the 3D ray unit vector continues
+    smoothly across the pole without reflecting back onto the same azimuth.
+    Non-flipped angles (0 <= to <= 180) are bit-identical to mod-360 wrapping.
+    """
+    to_mod = np.mod(to_deg, 360.0)
+    flipped = to_mod > 180.0
+    to_folded = np.where(flipped, 360.0 - to_mod, to_mod)
+    az_folded = np.mod(np.where(flipped, az_deg + 180.0, az_deg), 360.0)
+    return az_folded, to_folded
+
+
+def _angles_for_phase(
+    stations_or_sample: Dict[str, Any],
+    phase: str,
+) -> np.ndarray:
+    """Compute station MT coefficients, dispatching S phases to optional
+    ``Azimuth_S`` / ``TakeOffAngle_S`` when present (falling back to P angles
+    for any missing or non-finite entries)."""
+    phase_clean = phase.strip().lower()
+    if (
+        phase_clean.startswith("s")
+        and stations_or_sample.get("Azimuth_S") is not None
+        and stations_or_sample.get("TakeOffAngle_S") is not None
+    ):
+        az_s = np.asarray(stations_or_sample["Azimuth_S"], dtype=float)
+        to_s = np.asarray(stations_or_sample["TakeOffAngle_S"], dtype=float)
+        if not (np.all(np.isfinite(az_s)) and np.all(np.isfinite(to_s))):
+            az_p = np.asarray(stations_or_sample["Azimuth"], dtype=float)
+            to_p = np.asarray(stations_or_sample["TakeOffAngle"], dtype=float)
+            valid = np.isfinite(az_s) & np.isfinite(to_s)
+            az_s = np.where(valid, az_s, az_p)
+            to_s = np.where(valid, to_s, to_p)
+        return station_angles({"Azimuth": az_s, "TakeOffAngle": to_s}, phase)
+    return station_angles(stations_or_sample, phase)
+
+
 def build_location_samples_from_errors(
     data: Dict[str, Any],
     rng: Optional[np.random.Generator] = None,
@@ -93,8 +136,9 @@ def build_location_samples_from_errors(
     if rng is None:
         rng = np.random.default_rng()
 
-    station_info: Dict[str, Dict[str, float]] = {}
+    station_info: Dict[str, Dict[str, Optional[float]]] = {}
     any_nonzero = False
+    any_s_angles = False
 
     for key, value in data.items():
         if not isinstance(value, dict):
@@ -114,6 +158,17 @@ def build_location_samples_from_errors(
         if len(names) != az.shape[0] or len(names) != to.shape[0]:
             # Skip malformed station sets rather than failing the whole event.
             continue
+
+        has_s_here = False
+        if (
+            stations.get("Azimuth_S") is not None
+            and stations.get("TakeOffAngle_S") is not None
+        ):
+            az_s_arr = np.asarray(stations["Azimuth_S"], dtype=float).reshape(-1)
+            to_s_arr = np.asarray(stations["TakeOffAngle_S"], dtype=float).reshape(-1)
+            if az_s_arr.shape[0] == az.shape[0] and to_s_arr.shape[0] == to.shape[0]:
+                has_s_here = True
+                any_s_angles = True
 
         # Prefer global errors if provided; otherwise fall back to per-station
         # Azimuth_err/TakeOff_err fields for backwards compatibility.
@@ -144,19 +199,37 @@ def build_location_samples_from_errors(
                 az_err = np.zeros_like(az)
                 to_err = np.zeros_like(to)
 
-        for name, az0, to0, az_e, to_e in zip(names, az, to, az_err, to_err):
+        for idx_s, (name, az0, to0, az_e, to_e) in enumerate(
+            zip(names, az, to, az_err, to_err)
+        ):
+            if (
+                has_s_here
+                and np.isfinite(az_s_arr[idx_s])
+                and np.isfinite(to_s_arr[idx_s])
+            ):
+                az_s0: Optional[float] = float(az_s_arr[idx_s])
+                to_s0: Optional[float] = float(to_s_arr[idx_s])
+            else:
+                az_s0 = None
+                to_s0 = None
             if name not in station_info:
                 station_info[name] = {
                     "az": float(az0),
                     "to": float(to0),
+                    "az_s": az_s0,
+                    "to_s": to_s0,
                     "az_err": float(az_e),
                     "to_err": float(to_e),
                 }
             else:
                 info = station_info[name]
                 # Keep mean from first occurrence; accumulate maximum error.
-                info["az_err"] = max(info["az_err"], float(az_e))
-                info["to_err"] = max(info["to_err"], float(to_e))
+                info["az_err"] = max(float(info["az_err"]), float(az_e))
+                info["to_err"] = max(float(info["to_err"]), float(to_e))
+                # Capture S angles if an earlier key (e.g. PPolarity) omitted them.
+                if has_s_here and info["az_s"] is None:
+                    info["az_s"] = az_s0
+                    info["to_s"] = to_s0
                 if az_e != 0.0 or to_e != 0.0:
                     any_nonzero = True
 
@@ -170,34 +243,48 @@ def build_location_samples_from_errors(
     to_mu = np.empty(n_sta, dtype=float)
     az_sig = np.empty(n_sta, dtype=float)
     to_sig = np.empty(n_sta, dtype=float)
+    if any_s_angles:
+        az_s_mu = np.empty(n_sta, dtype=float)
+        to_s_mu = np.empty(n_sta, dtype=float)
 
     for i, name in enumerate(station_names):
         info = station_info[name]
-        az_mu[i] = info["az"]
-        to_mu[i] = info["to"]
-        az_sig[i] = info["az_err"]
-        to_sig[i] = info["to_err"]
+        az_mu[i] = float(info["az"])
+        to_mu[i] = float(info["to"])
+        az_sig[i] = float(info["az_err"])
+        to_sig[i] = float(info["to_err"])
+        if any_s_angles:
+            az_s_mu[i] = float(info["az_s"]) if info["az_s"] is not None else az_mu[i]
+            to_s_mu[i] = float(info["to_s"]) if info["to_s"] is not None else to_mu[i]
 
     samples: List[Dict[str, Any]] = []
     for _ in range(n_samples):
         # Sample with Gaussian noise; zero sigma yields the exact mean.
-        az_sample = rng.normal(az_mu, az_sig)
-        to_sample = rng.normal(to_mu, to_sig)
+        # Sampling around (az_mu, to_mu) preserves exact bit-for-bit RNG
+        # equivalence with legacy 1D draws when no S-phase angles are provided.
+        az_raw = rng.normal(az_mu, az_sig)
+        to_raw = rng.normal(to_mu, to_sig)
 
-        # Wrap angles to physical ranges. Take-off angles reflect at the
-        # 0/180 poles (mod-360 then fold) rather than clipping, so no
-        # probability mass accumulates at the boundaries.
-        az_sample = np.mod(az_sample, 360.0)
-        to_sample = np.mod(to_sample, 360.0)
-        to_sample = np.where(to_sample > 180.0, 360.0 - to_sample, to_sample)
+        az_sample, to_sample = _fold_spherical_angles(az_raw, to_raw)
 
-        samples.append(
-            {
-                "Name": list(station_names),
-                "Azimuth": az_sample.reshape(-1, 1),
-                "TakeOffAngle": to_sample.reshape(-1, 1),
-            }
-        )
+        sample_dict: Dict[str, Any] = {
+            "Name": list(station_names),
+            "Azimuth": az_sample.reshape(-1, 1),
+            "TakeOffAngle": to_sample.reshape(-1, 1),
+        }
+        if any_s_angles:
+            # Share the exact same per-station (d_az, d_to) perturbation between
+            # P and S so they co-vary physically while preserving true 3D
+            # differential refraction (to_S - to_P, az_S - az_P).
+            d_az = az_raw - az_mu
+            d_to = to_raw - to_mu
+            az_s_sample, to_s_sample = _fold_spherical_angles(
+                az_s_mu + d_az, to_s_mu + d_to
+            )
+            sample_dict["Azimuth_S"] = az_s_sample.reshape(-1, 1)
+            sample_dict["TakeOffAngle_S"] = to_s_sample.reshape(-1, 1)
+
+        samples.append(sample_dict)
 
     return samples
 
@@ -259,7 +346,13 @@ def polarity_matrix(
                 sample["Name"] = operator.itemgetter(*indices)(sample["Name"])
                 sample["TakeOffAngle"] = sample["TakeOffAngle"][indices]
                 sample["Azimuth"] = sample["Azimuth"][indices]
-                angles[:, i, :] = station_angles(sample, mode)
+                if (
+                    sample.get("TakeOffAngle_S") is not None
+                    and sample.get("Azimuth_S") is not None
+                ):
+                    sample["TakeOffAngle_S"] = np.asarray(sample["TakeOffAngle_S"])[indices]
+                    sample["Azimuth_S"] = np.asarray(sample["Azimuth_S"])[indices]
+                angles[:, i, :] = _angles_for_phase(sample, mode)
             angles = np.asarray(angles, dtype=float)
 
             # Fix for station order change with location samples
@@ -276,7 +369,7 @@ def polarity_matrix(
         else:
             n_stations = int(np.prod(np.asarray(data[key]["Stations"]["TakeOffAngle"]).shape))
             angles = np.zeros((n_stations, 1, 6), dtype=float)
-            angles[:, 0, :] = station_angles(data[key]["Stations"], mode)
+            angles[:, 0, :] = _angles_for_phase(data[key]["Stations"], mode)
             measured = data[key]["Measured"]
             _error = np.asarray(data[key]["Error"], dtype=float).flatten()
             if "IncorrectPolarityProbability" in data[key]:
@@ -380,7 +473,13 @@ def amplitude_matrix(
                 sample["Name"] = operator.itemgetter(*indices)(sample["Name"])
                 sample["TakeOffAngle"] = sample["TakeOffAngle"][indices]
                 sample["Azimuth"] = sample["Azimuth"][indices]
-                angles[:, i, :] = station_angles(sample, phase)
+                if (
+                    sample.get("TakeOffAngle_S") is not None
+                    and sample.get("Azimuth_S") is not None
+                ):
+                    sample["TakeOffAngle_S"] = np.asarray(sample["TakeOffAngle_S"])[indices]
+                    sample["Azimuth_S"] = np.asarray(sample["Azimuth_S"])[indices]
+                angles[:, i, :] = _angles_for_phase(sample, phase)
             angles = np.asarray(angles, dtype=float)
 
             data_indices = [
@@ -393,7 +492,7 @@ def amplitude_matrix(
                 np.prod(np.asarray(data[key]["Stations"]["TakeOffAngle"]).shape)
             )
             angles = np.zeros((n_stations, 1, 6), dtype=float)
-            angles[:, 0, :] = station_angles(data[key]["Stations"], phase)
+            angles[:, 0, :] = _angles_for_phase(data[key]["Stations"], phase)
             angles = np.asarray(angles, dtype=float)
             measured = np.asarray(data[key]["Measured"], dtype=float)
             error = np.asarray(data[key]["Error"], dtype=float)
@@ -500,9 +599,15 @@ def amplitude_ratio_matrix(
                 sample["Name"] = operator.itemgetter(*indices)(sample["Name"])
                 sample["TakeOffAngle"] = sample["TakeOffAngle"][indices]
                 sample["Azimuth"] = sample["Azimuth"][indices]
+                if (
+                    sample.get("TakeOffAngle_S") is not None
+                    and sample.get("Azimuth_S") is not None
+                ):
+                    sample["TakeOffAngle_S"] = np.asarray(sample["TakeOffAngle_S"])[indices]
+                    sample["Azimuth_S"] = np.asarray(sample["Azimuth_S"])[indices]
                 num_phase, den_phase = phase.split("/")
-                angles1[:, i, :] = station_angles(sample, num_phase)
-                angles2[:, i, :] = station_angles(sample, den_phase)
+                angles1[:, i, :] = _angles_for_phase(sample, num_phase)
+                angles2[:, i, :] = _angles_for_phase(sample, den_phase)
             angles1 = np.asarray(angles1, dtype=float)
             angles2 = np.asarray(angles2, dtype=float)
             angles = [angles1, angles2]
@@ -517,8 +622,8 @@ def amplitude_ratio_matrix(
             angles1 = np.zeros((n_stations, 1, 6), dtype=float)
             angles2 = np.zeros((n_stations, 1, 6), dtype=float)
             num_phase, den_phase = phase.split("/")
-            angles1[:, 0, :] = station_angles(data[key]["Stations"], num_phase)
-            angles2[:, 0, :] = station_angles(data[key]["Stations"], den_phase)
+            angles1[:, 0, :] = _angles_for_phase(data[key]["Stations"], num_phase)
+            angles2[:, 0, :] = _angles_for_phase(data[key]["Stations"], den_phase)
             angles1 = np.asarray(angles1, dtype=float)
             angles2 = np.asarray(angles2, dtype=float)
             angles = [angles1, angles2]
