@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Union
 import multiprocessing as mp
+import os
 import queue
 import re
 import shutil
@@ -109,6 +110,18 @@ def softplus_inv(x, eps: float = 1e-6):
     return jnp.where(is_large, large, small)
 
 
+def _chain_worker_init(threads_per_chain: int) -> None:
+    """Bound OpenMP/BLAS threads inside each spawned multi-chain CPU worker."""
+    val = str(max(1, int(threads_per_chain)))
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[var] = val
+
+
 def _blackjax_process_chain_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run one BlackJAX chain in a spawned CPU process."""
     import jax
@@ -140,6 +153,7 @@ def _blackjax_process_chain_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
         irmh_n_components=payload.get("irmh_n_components", 3),
         irmh_steps=payload.get("irmh_steps", 1),
         irmh_em_iters=payload.get("irmh_em_iters", 8),
+        likelihood_backend=payload.get("likelihood_backend"),
         nuts_adapt_steps=payload["nuts_adapt_steps"],
         nuts_initial_step_size=payload["nuts_initial_step_size"],
         nuts_target_acceptance=payload["nuts_target_acceptance"],
@@ -291,6 +305,7 @@ class InversionBlackJAX:
         irmh_n_components: int = 3,
         irmh_steps: int = 1,
         irmh_em_iters: int = 8,
+        likelihood_backend: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         # Normalize data to a list
@@ -353,6 +368,7 @@ class InversionBlackJAX:
         self.irmh_em_iters = int(irmh_em_iters)
         if self.irmh_em_iters < 1:
             raise ValueError("irmh_em_iters must be >= 1")
+        self.likelihood_backend = likelihood_backend
         self.nuts_adapt_steps = nuts_adapt_steps
         self.nuts_initial_step_size = nuts_initial_step_size
         self.nuts_target_acceptance = nuts_target_acceptance
@@ -644,6 +660,7 @@ class InversionBlackJAX:
                     "irmh_n_components": self.irmh_n_components,
                     "irmh_steps": self.irmh_steps,
                     "irmh_em_iters": self.irmh_em_iters,
+                    "likelihood_backend": self.likelihood_backend,
                     "nuts_adapt_steps": self.nuts_adapt_steps,
                     "nuts_initial_step_size": self.nuts_initial_step_size,
                     "nuts_target_acceptance": self.nuts_target_acceptance,
@@ -675,9 +692,26 @@ class InversionBlackJAX:
         )
         print(initial_block, flush=True)
         printed_lines = initial_block.count("\n") + 1
+        env_omp = os.environ.get("SMTI_CPU_THREADS") or os.environ.get("OMP_NUM_THREADS")
+        phys_est = max(1, (os.cpu_count() or 4) // 2)
+        try:
+            omp_val = int(env_omp) if env_omp else phys_est
+        except ValueError:
+            omp_val = phys_est
+        # If OMP_NUM_THREADS was already set small (e.g. 4-8 per chain), keep it
+        # rather than dividing it down to 1; otherwise split the machine budget
+        # across the spawned chain processes to avoid oversubscription.
+        if omp_val > max(8, phys_est // max(1, int(max_workers))):
+            threads_per_chain = max(1, min(16, omp_val // max(1, int(max_workers))))
+        else:
+            threads_per_chain = max(1, min(16, omp_val))
         with ctx.Manager() as manager:
             progress_queue = manager.Queue()
-            with ctx.Pool(processes=max_workers) as pool:
+            with ctx.Pool(
+                processes=max_workers,
+                initializer=_chain_worker_init,
+                initargs=(threads_per_chain,),
+            ) as pool:
                 async_results = []
                 for payload in chain_payloads:
                     worker_payload = dict(payload)
@@ -1334,6 +1368,51 @@ class InversionBlackJAX:
             # A NaN position must always be rejected, whatever the tails do.
             return jnp.where(jnp.isnan(log_p), -jnp.inf, log_p)
 
+        # Use fused C++17/CUDA XLA FFI likelihood when available and compatible
+        # (NUTS requires reverse-mode AD through loglikelihood_fn, and
+        # station_smooth uses per-station sigma arrays).
+        use_ffi_single = False
+        if (not station_smooth_ar) and self.mcmc_kernel != "nuts":
+            _req_backend = (
+                self.likelihood_backend
+                if self.likelihood_backend is not None
+                else os.environ.get("SMTI_LIKELIHOOD_BACKEND", "auto")
+            )
+            _req_backend = str(_req_backend).strip().lower()
+            if _req_backend in ("auto", "ffi"):
+                from .ffi_likelihood import ffi_available, ffi_loglikelihood
+
+                if ffi_available():
+                    use_ffi_single = True
+                    _ffi_n_pol = jnp.asarray(
+                        int(a_pol_jax.shape[0]) if has_pol else 0, dtype=jnp.int32
+                    )
+                    _ffi_n_ar = jnp.asarray(
+                        int(a1_ar_jax.shape[0]) if has_ar else 0, dtype=jnp.int32
+                    )
+                    _ffi_active = jnp.asarray(1, dtype=jnp.int32)
+                    if has_pol:
+                        _ffi_pol_mask = jnp.ones((a_pol_jax.shape[0],), dtype=a_pol_jax.dtype)
+                        if isinstance(incorrect_prob_jax, float):
+                            _ffi_inc_prob = jnp.full(
+                                (a_pol_jax.shape[0],), incorrect_prob_jax, dtype=a_pol_jax.dtype
+                            )
+                        else:
+                            _ffi_inc_prob = jnp.asarray(incorrect_prob_jax, dtype=a_pol_jax.dtype)
+                    else:
+                        _ffi_pol_mask = None
+                        _ffi_inc_prob = None
+                    _ffi_ar_mask = (
+                        jnp.ones((a1_ar_jax.shape[0],), dtype=a1_ar_jax.dtype)
+                        if has_ar
+                        else None
+                    )
+                elif _req_backend == "ffi":
+                    raise RuntimeError(
+                        "likelihood_backend='ffi' requested, but the native XLA FFI "
+                        "library is not built. Run: python SMTI/src/native/build_native.py"
+                    )
+
         def loglikelihood_fn(position):
             """Combined log-likelihood for polarity and amplitude ratio."""
             params = _unconstrained_to_params(position)
@@ -1345,6 +1424,31 @@ class InversionBlackJAX:
 
             # Compute MT6 from Tape parameters
             mt6 = jax_Tape_MT6(gamma, delta, kappa, h, sigma)
+
+            if use_ffi_single:
+                sigma_ar_val = (
+                    params["sigma_amp_ratio"]
+                    if has_ar
+                    else jnp.asarray(1.0, dtype=mt6.dtype)
+                )
+                return ffi_loglikelihood(
+                    mt6,
+                    sigma_ar_val,
+                    a_pol=a_pol_jax if has_pol else None,
+                    pol_mask=_ffi_pol_mask,
+                    error_pol=error_pol_jax if has_pol else None,
+                    incorrect_prob=_ffi_inc_prob,
+                    a1_ar=a1_ar_jax if has_ar else None,
+                    a2_ar=a2_ar_jax if has_ar else None,
+                    ar_mask=_ffi_ar_mask,
+                    amp_ratio_obs=amp_ratio_obs_jax if has_ar else None,
+                    log_ratio_sigma=log_ratio_sigma_jax if has_ar else None,
+                    n_pol_actual=_ffi_n_pol,
+                    n_ar_actual=_ffi_n_ar,
+                    active=_ffi_active,
+                    has_pol=has_pol,
+                    has_ar=has_ar,
+                )
 
             log_lik = 0.0
 

@@ -75,8 +75,8 @@ import numpy as np
 from .bounded_process_pool import bounded_process_pool_map
 from .inversion_blackjax import InversionBlackJAX as Inversion
 
-#: the three jitted programs built per batched configuration (batched:712-764)
-GPU_PROGRAM_NAMES = ("init_fn", "step_fn", "read_back")
+#: the jitted programs built per batched configuration
+GPU_PROGRAM_NAMES = ("init_fn", "step_fn", "read_back", "eval_final")
 
 #: matches run_batched's per-stage progress line, e.g.
 #: "[bucket 1/1 ...] stage   7: lambda min=0.04 ... finished=0/2 ESS ..."
@@ -139,8 +139,15 @@ def pin_this_process_to_cpu(context: str = "") -> None:
 def configure_worker_device(event_workers: int, worker_device: str) -> str:
     resolved_device = resolve_worker_device(event_workers, worker_device)
     if resolved_device == "cpu":
+        if "OMP_NUM_THREADS" not in os.environ:
+            phys_est = max(1, (os.cpu_count() or 4) // 2)
+            per_worker = max(1, phys_est // max(1, int(event_workers)))
+            os.environ["OMP_NUM_THREADS"] = str(per_worker)
         pin_this_process_to_cpu("event workers")
-        print("Worker device: CPU; JAX forced to CPU for event workers to avoid multi-process GPU OOM.")
+        print(
+            "Worker device: CPU; JAX forced to CPU for event workers to avoid "
+            f"multi-process GPU OOM (OMP_NUM_THREADS={os.environ.get('OMP_NUM_THREADS')})."
+        )
     elif event_workers > 1:
         print("Worker device: GPU; warning: multiple GPU worker processes may OOM on a single small GPU.")
     return resolved_device
@@ -277,23 +284,43 @@ def _gpu_worker_main(task_q, result_q, cfg: dict) -> None:
     line_buffer_stdout()  # keep the child's lines in order with the driver's
 
     try:
-        # The driver pops JAX_PLATFORMS/JAX_PLATFORM_NAME from os.environ before
-        # spawning this child (and only then forces ITSELF onto the CPU
-        # backend), so jax picks the GPU here. Popping them in this function
-        # would be too late: spawn re-imports this module, which imports jax,
-        # and jax snapshots its platform config at import.
-        os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
-        if cfg.get("mem_fraction"):
-            os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(cfg["mem_fraction"])
+        worker_dev = str(cfg.get("worker_device", "gpu")).lower()
+        if worker_dev == "cpu":
+            os.environ["JAX_PLATFORMS"] = "cpu"
+            os.environ["JAX_PLATFORM_NAME"] = "cpu"
+            # In single-worker CPU-batched mode, give the OpenMP C++17 SIMD
+            # kernel up to half the logical CPUs (capped at 32 for NUMA
+            # locality) unless the caller explicitly set SMTI_CPU_THREADS.
+            phys_est = max(1, (os.cpu_count() or 4) // 2)
+            omp_target = os.environ.get("SMTI_CPU_THREADS") or str(min(32, phys_est))
+            os.environ["OMP_NUM_THREADS"] = str(omp_target)
+            # Also cap BLAS threads to 1 so OpenMP SIMD doesn't fight BLAS
+            os.environ["OPENBLAS_NUM_THREADS"] = "1"
+            os.environ["MKL_NUM_THREADS"] = "1"
+        else:
+            os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+            if cfg.get("mem_fraction"):
+                os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(cfg["mem_fraction"])
 
         import jax
+
+        if worker_dev == "cpu":
+            jax.config.update("jax_platform_name", "cpu")
 
         # jax_enable_x64 is process-global and src.tape_jax switched it ON when
         # this module imported InversionBlackJAX. Switch it off now, before the
         # first array exists -- that is what makes the fp32 sampler fp32.
         jax.config.update("jax_enable_x64", False)
-        from .inversion_blackjax_batched import run_batched
+        cache_dir = cfg.get("compilation_cache_dir") or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+            jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+        from .inversion_blackjax_batched import (
+            _resolve_likelihood_backend,
+            run_batched,
+        )
 
+        resolved_backend = _resolve_likelihood_backend(cfg.get("likelihood_backend"))
         compiles = _attach_compile_counter() if cfg.get("log_compiles") else None
         devices = [str(d) for d in jax.devices()]
         result_q.put(
@@ -302,6 +329,7 @@ def _gpu_worker_main(task_q, result_q, cfg: dict) -> None:
                 "devices": devices,
                 "x64": bool(jax.config.jax_enable_x64),
                 "pid": os.getpid(),
+                "likelihood_backend": resolved_backend,
             }
         )
     except BaseException as exc:  # noqa: BLE001
@@ -373,6 +401,7 @@ def _gpu_worker_main(task_q, result_q, cfg: dict) -> None:
                 pad_multiple=cfg.get("pad_multiple", 16),
                 return_failures=True,
                 progress_callback=emit,
+                likelihood_backend=cfg.get("likelihood_backend"),
                 **run_kwargs,
             )
             payload["results"] = results
@@ -445,12 +474,15 @@ class GpuBatchWorker:
                 f"{message.get('error')}\n{message.get('traceback', '')}"
             )
         self.devices = message["devices"]
+        self.likelihood_backend = message.get("likelihood_backend", "jax")
+        worker_dev = str(self.cfg.get("worker_device", "gpu")).lower()
+        tag = "CPU" if worker_dev == "cpu" else "GPU"
         print(
-            f"fp32 GPU worker ready (pid {message['pid']}, devices={self.devices}, "
-            f"jax_enable_x64={message['x64']})",
+            f"fp32 {tag} worker ready (pid {message['pid']}, devices={self.devices}, "
+            f"jax_enable_x64={message['x64']}, likelihood_backend={self.likelihood_backend})",
             flush=True,
         )
-        if not any("cuda" in d.lower() or "gpu" in d.lower() for d in self.devices):
+        if worker_dev != "cpu" and not any("cuda" in d.lower() or "gpu" in d.lower() for d in self.devices):
             raise RuntimeError(
                 f"fp32 GPU worker came up on {self.devices}; expected a CUDA device. "
                 "Unset JAX_PLATFORMS / JAX_PLATFORM_NAME / CUDA_VISIBLE_DEVICES "
@@ -539,7 +571,10 @@ def gpu_submissions(
     trailing piece of ``<= batch_events`` events is merged into its predecessor,
     because such a piece would again run at its own narrow width.
     """
-    submit_cap = max(int(submit_cap), int(batch_events))
+    batch_events = max(1, int(batch_events))
+    # Align submit_cap to a multiple of batch_events so full submissions never
+    # leave a small remainder chunk (e.g. 32 = 5*6 + 2 -> +16 wasted pad rows).
+    aligned_cap = max(batch_events, (int(submit_cap) // batch_events) * batch_events)
     groups: list[list[dict]] = []
     for prep in preps:
         if groups and prep["bucket_key"] == groups[-1][0]["bucket_key"]:
@@ -549,7 +584,7 @@ def gpu_submissions(
 
     submissions: list[list[dict]] = []
     for group in groups:
-        pieces = [group[i:i + submit_cap] for i in range(0, len(group), submit_cap)]
+        pieces = [group[i:i + aligned_cap] for i in range(0, len(group), aligned_cap)]
         if len(pieces) > 1 and len(pieces[-1]) <= batch_events:
             pieces[-2].extend(pieces.pop())
         submissions.extend(pieces)
@@ -607,6 +642,13 @@ def _post_pool_init() -> None:
     (``pin_this_process_to_cpu`` sets it), so that import already lands on the
     CPU.  This call makes it true even if the env var was lost.
     """
+    for env_key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[env_key] = "1"
     pin_this_process_to_cpu("post-processing pool worker")
     line_buffer_stdout()
 
@@ -660,7 +702,7 @@ class PostProcessPool:
         max_workers: int,
         on_done,
         task_fn,
-        pending_multiplier: int = 2,
+        pending_multiplier: int = 4,
         max_restarts: int = 2,
         label: str = "post-processing pool",
         job_timeout: float = 3600.0,
@@ -1085,6 +1127,9 @@ def run_event_batch_gpu(
     post_job_timeout: float = 3600.0,
     post_poll_seconds: float = 30.0,
     post_tasks_per_child: int | None = 50,
+    likelihood_backend: str | None = None,
+    compilation_cache_dir: str | None = None,
+    worker_device: str = "gpu",
 ) -> list[dict]:
     """Batched fp32 GPU mode: one persistent worker, shape-grouped, overlapped.
 
@@ -1172,29 +1217,41 @@ def run_event_batch_gpu(
     if event_log_dir is None:
         event_log_dir = os.path.join(output_dir, "event_logs")
     os.makedirs(event_log_dir, exist_ok=True)
+    dev_label = "CPU" if str(worker_device).lower() == "cpu" else "GPU"
     print(
-        f"Worker device: GPU (batched). {total} events, {gpu_batch_events} events/batch "
+        f"Worker device: {dev_label} (batched). {total} events, {gpu_batch_events} events/batch "
         f"x {num_chains} chains = B<={max_batch}, smc_dtype={smc_dtype}, "
         f"random_seed={random_seed}."
     )
     print(f"Per-event logs: {event_log_dir}")
 
-    # The spawned worker inherits os.environ. The README's step-4 recipe starts
-    # with JAX_PLATFORMS=cpu, which would silently put the "GPU" worker on the
-    # CPU backend, so strip those two here; the driver pins ITSELF to the CPU
-    # backend right after the spawn (jax.config, not the env var -- see
-    # pin_this_process_to_cpu).
-    stripped = {
-        key: os.environ.pop(key)
-        for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME")
-        if key in os.environ
-    }
-    if stripped:
-        print(
-            "note: removing "
-            + ", ".join(f"{k}={v!r}" for k, v in stripped.items())
-            + " from the fp32 GPU worker's environment (it needs the CUDA backend)."
-        )
+    prev_omp = os.environ.get("OMP_NUM_THREADS")
+    if dev_label == "CPU":
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        os.environ["JAX_PLATFORM_NAME"] = "cpu"
+        # Must set OMP_NUM_THREADS *before* spawning the child process so
+        # libgomp reads it at library load time (setting it inside the child
+        # after numpy/libgomp import is ignored by libgomp).
+        phys_est = max(1, (os.cpu_count() or 4) // 2)
+        omp_target = os.environ.get("SMTI_CPU_THREADS") or str(min(32, phys_est))
+        os.environ["OMP_NUM_THREADS"] = str(omp_target)
+    else:
+        # The spawned worker inherits os.environ. The README's step-4 recipe starts
+        # with JAX_PLATFORMS=cpu, which would silently put the "GPU" worker on the
+        # CPU backend, so strip those two here; the driver pins ITSELF to the CPU
+        # backend right after the spawn (jax.config, not the env var -- see
+        # pin_this_process_to_cpu).
+        stripped = {
+            key: os.environ.pop(key)
+            for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME")
+            if key in os.environ
+        }
+        if stripped:
+            print(
+                "note: removing "
+                + ", ".join(f"{k}={v!r}" for k, v in stripped.items())
+                + " from the fp32 GPU worker's environment (it needs the CUDA backend)."
+            )
 
     worker = GpuBatchWorker(
         {
@@ -1206,6 +1263,9 @@ def run_event_batch_gpu(
             "mem_fraction": mem_fraction,
             "per_event_seeds": True,
             "pad_multiple": int(pad_multiple),
+            "likelihood_backend": likelihood_backend,
+            "compilation_cache_dir": compilation_cache_dir,
+            "worker_device": str(worker_device).lower(),
         }
     )
     try:
@@ -1213,6 +1273,12 @@ def run_event_batch_gpu(
     except BaseException:
         worker.close()  # never leave a half-started child holding the GPU
         raise
+    finally:
+        if dev_label == "CPU":
+            if prev_omp is None:
+                os.environ.pop("OMP_NUM_THREADS", None)
+            else:
+                os.environ["OMP_NUM_THREADS"] = prev_omp
 
     results: list[dict] = []
     try:
@@ -1299,12 +1365,15 @@ def _run_event_batch_gpu_inner(
     t_load = time.time()
     if load_workers > 1 and total > 1:
         print(f"Loading {total} events with {load_workers} loader processes...")
+        # Loader tasks are lightweight pure-Python/NumPy reads; avoid respawning
+        # workers every 10 events (which pays process-start + import overhead).
+        load_recycle = max(200, int(max_events_per_worker))
         loaded_iter = bounded_process_pool_map(
             load_task_fn,
             iter_load_tasks(events_dat),
             max_workers=load_workers,
             mp_context=mp.get_context("spawn"),
-            max_tasks_per_child=max(1, int(max_events_per_worker)),
+            max_tasks_per_child=load_recycle,
             label="Step 4 GPU loader pool",
         )
     else:

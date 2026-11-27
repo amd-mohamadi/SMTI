@@ -1102,6 +1102,12 @@ def _diag_gmm_bic(
     k_max: int,
     seed: int,
 ) -> Tuple[np.ndarray, Dict[int, float]]:
+    from .postproc_native import diag_gmm_bic_native
+
+    native_res = diag_gmm_bic_native(features, k_max=k_max, seed=seed)
+    if native_res is not None:
+        return native_res
+
     n_samples = int(features.shape[0])
     k_hi = min(max(int(k_max), 1), n_samples)
     fits: Dict[int, Tuple[float, GaussianMixture]] = {}
@@ -1261,11 +1267,20 @@ def cluster_orientation_params(
         # member minimizing the mean Kagan distance to the cluster.
         cands = members[np.unique(np.linspace(0, members.size - 1, min(members.size, 32)).astype(int))]
         targets = members[np.unique(np.linspace(0, members.size - 1, min(members.size, 256)).astype(int))]
-        cost = [
-            float(np.mean(kagan_angles_deg(k[c], hh[c], ss[c], k[targets], hh[targets], ss[targets])))
-            for c in cands
-        ]
-        best = int(cands[int(np.argmin(cost))])
+        u_cands = orientation_matrices(k[cands], hh[cands], ss[cands])       # (C, 3, 3)
+        u_targs = orientation_matrices(k[targets], hh[targets], ss[targets]) # (T, 3, 3)
+        # Pairwise Kagan distance matrix (C, T) across the 4 DC symmetries.
+        # trace(U_c^T @ U_t @ S) = sum_{a,b} U_c[a,b] * U_t[a,b] * S[b,b]
+        # Compute column-wise dot products M[c, t, b] = sum_a U_c[c, a, b] * U_t[t, a, b].
+        col_dots = np.einsum("cab,tab->ctb", u_cands, u_targs)  # (C, T, 3)
+        c0, c1, c2 = col_dots[..., 0], col_dots[..., 1], col_dots[..., 2]
+        max_tr = np.maximum(
+            np.maximum(c0 + c1 + c2, c0 - c1 - c2),
+            np.maximum(-c0 + c1 - c2, -c0 - c1 + c2),
+        )
+        cosang = np.clip(0.5 * (max_tr - 1.0), -1.0, 1.0)
+        ang = np.degrees(np.arccos(cosang))  # (C, T)
+        best = int(cands[int(np.argmin(np.mean(ang, axis=1)))])
         return float(k[best]), float(hh[best]), float(ss[best])
 
     def representative(cluster: Dict[str, Any]) -> Tuple[float, float, float]:
@@ -1573,20 +1588,36 @@ def _block_ess_rhat(
     ess_target: float,
     missing_conv: float = 0.5,
     apply_rhat_gate: bool = True,
+    summary_df: Optional[Any] = None,
 ) -> Tuple[float, float, float]:
     """
     Return ``(s_conv, ess_min, r_hat_max)`` for a parameter block.
 
+    If ``summary_df`` (a precomputed ``az.summary`` DataFrame with ``ess_bulk``
+    and ``r_hat`` columns) is provided, it is reused directly instead of
+    re-running ``az.summary(idata, ...)``.
     If ``idata`` is missing or ESS cannot be computed, ``s_conv`` falls back
     to ``missing_conv`` (neutral 0.5 by default).
     """
-    if idata is None:
-        return float(missing_conv), float("nan"), float("nan")
+    summary = None
+    if summary_df is not None:
+        try:
+            if (
+                not summary_df.empty
+                and "ess_bulk" in summary_df.columns
+                and "r_hat" in summary_df.columns
+            ):
+                summary = summary_df
+        except Exception:
+            summary = None
 
-    try:
-        summary = az.summary(idata, var_names=list(var_names), kind="all")
-    except Exception:
-        return float(missing_conv), float("nan"), float("nan")
+    if summary is None:
+        if idata is None:
+            return float(missing_conv), float("nan"), float("nan")
+        try:
+            summary = az.summary(idata, var_names=list(var_names), kind="all")
+        except Exception:
+            return float(missing_conv), float("nan"), float("nan")
 
     if summary is None or summary.empty:
         return float(missing_conv), float("nan"), float("nan")
@@ -1680,6 +1711,7 @@ def mt_fit_quality_scores(
     q90_ndc_bad: float = 45.0,
     d_mm_ndc_good: float = 3.0,
     d_mm_ndc_bad: float = 35.0,
+    summary_df: Optional[Any] = None,
 ) -> dict:
     """Revised clustering-free Qdc/Qndc (202608_fit_quality_metric.md).
 
@@ -1736,7 +1768,7 @@ def mt_fit_quality_scores(
     out["d_mm_dc_deg"] = float(ang_dc[med_dc])
 
     s_conv_dc, ess_min_dc, rhat_max_dc = _block_ess_rhat(
-        idata, ("kappa", "h", "sigma"), ess_target=ess_target
+        idata, ("kappa", "h", "sigma"), ess_target=ess_target, summary_df=summary_df
     )
     out["s_conv_dc"] = float(s_conv_dc)
     out["ess_min_dc"] = float(ess_min_dc)
@@ -1765,7 +1797,7 @@ def mt_fit_quality_scores(
     out["d_mm_ndc_deg"] = float(ang_ndc[med_ndc])
 
     s_conv_ndc, ess_min_ndc, rhat_max_ndc = _block_ess_rhat(
-        idata, ("gamma", "delta"), ess_target=ess_target
+        idata, ("gamma", "delta"), ess_target=ess_target, summary_df=summary_df
     )
     out["s_conv_ndc"] = float(s_conv_ndc)
     out["ess_min_ndc"] = float(ess_min_ndc)
@@ -1809,6 +1841,7 @@ def mt_quality_scores_dc_ndc(
     cluster_seed: int = 0,
     dc_canonicalize: bool = True,
     dc_mode_representative: str = "medoid",
+    summary_df: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Compute separate orientation (Qdc) and source-type (Qndc) quality scores.
@@ -1953,7 +1986,7 @@ def mt_quality_scores_dc_ndc(
         mode["mean_delta"] = float(np.mean(d1[mask]))
 
     s_conv_dc, ess_min_dc, rhat_max_dc = _block_ess_rhat(
-        idata, ("kappa", "h", "sigma"), ess_target=ess_target
+        idata, ("kappa", "h", "sigma"), ess_target=ess_target, summary_df=summary_df
     )
     if np.isfinite(ess_min_dc) and ess_min_dc < float(ess_healthy_bic):
         warnings.warn(
@@ -2007,7 +2040,7 @@ def mt_quality_scores_dc_ndc(
     s_prec_ndc = _precision_from_quantiles(q50_l, q90_l, lune_good, lune_bad)
     s_mode_ndc = float(lune_cluster["s_mode_ndc"])
     s_conv_ndc, ess_min_ndc, rhat_max_ndc = _block_ess_rhat(
-        idata, ("gamma", "delta"), ess_target=ess_target
+        idata, ("gamma", "delta"), ess_target=ess_target, summary_df=summary_df
     )
     if np.isfinite(ess_min_ndc) and ess_min_ndc < float(ess_healthy_bic):
         warnings.warn(

@@ -168,11 +168,73 @@ def Tape_MT6(
     h_flat = h.ravel()
     s_flat = s.ravel()
     n = g_flat.size
+    if n == 0:
+        return np.empty((6, 0), dtype=float)
 
-    MT6 = np.empty((6, n), dtype=float)
-    for i in range(n):
-        MT33 = Tape_MT33(g_flat[i], d_flat[i], k_flat[i], h_flat[i], s_flat[i])
-        MT6[:, i] = MT33_MT6(MT33)
+    # Vectorized GD_E: eigenvalues (e0, e1, e2)
+    phi = (0.5 * np.pi) - d_flat
+    sin_phi = np.sin(phi)
+    x0 = np.cos(g_flat) * sin_phi
+    x1 = np.sin(g_flat) * sin_phi
+    x2 = np.cos(phi)
+
+    s2 = np.sqrt(2.0)
+    s3 = np.sqrt(3.0)
+    inv_s6 = 1.0 / np.sqrt(6.0)
+    e0 = inv_s6 * (s3 * x0 - x1 + s2 * x2)
+    e1 = inv_s6 * (2.0 * x1 + s2 * x2)
+    e2 = inv_s6 * (-s3 * x0 - x1 + s2 * x2)
+
+    # Vectorized SDR_TNP + FP_TNP
+    dip = np.arccos(h_flat)
+    cos_k = np.cos(k_flat)
+    sin_k = np.sin(k_flat)
+    cos_d = np.cos(dip)
+    sin_d = np.sin(dip)
+    cos_r = np.cos(s_flat)
+    sin_r = np.sin(s_flat)
+
+    n1_0 = (cos_k * cos_r) + (sin_k * cos_d * sin_r)
+    n1_1 = (sin_k * cos_r) - (cos_k * cos_d * sin_r)
+    n1_2 = -sin_d * sin_r
+
+    n2_0 = -sin_k * sin_d
+    n2_1 = cos_k * sin_d
+    n2_2 = -cos_d
+
+    t0 = n1_0 + n2_0
+    t1 = n1_1 + n2_1
+    t2 = n1_2 + n2_2
+    t_norm = np.sqrt(t0 * t0 + t1 * t1 + t2 * t2)
+    t0 = t0 / t_norm
+    t1 = t1 / t_norm
+    t2 = t2 / t_norm
+
+    p0 = n1_0 - n2_0
+    p1 = n1_1 - n2_1
+    p2 = n1_2 - n2_2
+    p_norm = np.sqrt(p0 * p0 + p1 * p1 + p2 * p2)
+    p0 = p0 / p_norm
+    p1 = p1 / p_norm
+    p2 = p2 / p_norm
+
+    # N = -cross(T, P)
+    nx0 = -(t1 * p2 - t2 * p1)
+    nx1 = -(t2 * p0 - t0 * p2)
+    nx2 = -(t0 * p1 - t1 * p0)
+
+    # MT33 = L @ diag(E) @ L.T with L = [T, N, P], packed to normalized MT6
+    mxx = e0 * t0 * t0 + e1 * nx0 * nx0 + e2 * p0 * p0
+    myy = e0 * t1 * t1 + e1 * nx1 * nx1 + e2 * p1 * p1
+    mzz = e0 * t2 * t2 + e1 * nx2 * nx2 + e2 * p2 * p2
+    mxy = e0 * t0 * t1 + e1 * nx0 * nx1 + e2 * p0 * p1
+    mxz = e0 * t0 * t2 + e1 * nx0 * nx2 + e2 * p0 * p2
+    myz = e0 * t1 * t2 + e1 * nx1 * nx2 + e2 * p1 * p2
+
+    MT6 = np.vstack([mxx, myy, mzz, s2 * mxy, s2 * mxz, s2 * myz])
+    norm = np.sqrt(np.sum(MT6 * MT6, axis=0))
+    nz = norm != 0.0
+    MT6[:, nz] /= norm[nz]
     return MT6
 
 

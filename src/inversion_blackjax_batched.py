@@ -92,6 +92,7 @@ from .irmh_kernel import (
     DiagGMM,
 )
 from .data_prep import build_location_samples_from_errors
+from .ffi_likelihood import ffi_available, ffi_loglikelihood
 from .tape import Tape_MT6
 from .tape_jax_dtype import jax_Tape_MT6
 # Imported at module level (before any array exists) so the fp32 recipe above
@@ -160,6 +161,7 @@ class Bucket:
     entries: List[BatchEntry] = field(default_factory=list)
     data: Dict[str, np.ndarray] = field(default_factory=dict)
     n_active: Optional[int] = None
+    use_ffi: bool = False
 
     @property
     def size(self) -> int:
@@ -271,6 +273,7 @@ def _pad_event_arrays(
         padded = np.zeros((n_pol, n_loc, 6), dtype=np.float64)
         padded[:n] = a_pol
         out["a_pol"] = padded
+        out["n_pol_actual"] = np.int32(n)
 
         mask = np.zeros(n_pol, dtype=np.float64)
         mask[:n] = 1.0
@@ -289,6 +292,8 @@ def _pad_event_arrays(
         inc = np.zeros(n_pol, dtype=np.float64)
         inc[:n] = np.asarray(inc_raw, dtype=np.float64).reshape(-1)
         out["incorrect_prob"] = inc
+    else:
+        out["n_pol_actual"] = np.int32(0)
 
     if prep["has_ar"]:
         a1 = np.asarray(prep["a1_ar"], dtype=np.float64)
@@ -300,6 +305,7 @@ def _pad_event_arrays(
             padded = np.zeros((n_ar, n_loc, 6), dtype=np.float64)
             padded[:n] = arr
             out[name] = padded
+        out["n_ar_actual"] = np.int32(n)
 
         mask = np.zeros(n_ar, dtype=np.float64)
         mask[:n] = 1.0
@@ -312,6 +318,8 @@ def _pad_event_arrays(
         sig = np.ones(n_ar, dtype=np.float64)
         sig[:n] = np.asarray(prep["log_ratio_sigma"], dtype=np.float64).reshape(-1)
         out["log_ratio_sigma"] = sig
+    else:
+        out["n_ar_actual"] = np.int32(0)
 
     return out
 
@@ -499,6 +507,30 @@ def _make_unconstrained_to_params(has_ar: bool) -> Callable:
     return _unconstrained_to_params
 
 
+def _resolve_likelihood_backend(requested: Optional[str] = None) -> str:
+    """Resolve ``'auto' | 'ffi' | 'jax'`` against env override and compiled libs."""
+    import os
+
+    choice = requested
+    if choice is None:
+        choice = os.environ.get("SMTI_LIKELIHOOD_BACKEND", "auto")
+    choice = str(choice).strip().lower()
+    if choice not in ("auto", "ffi", "jax"):
+        raise ValueError(
+            f"likelihood_backend must be one of {{'auto', 'ffi', 'jax'}}, got {choice!r}"
+        )
+    if choice == "jax":
+        return "jax"
+    avail = ffi_available()
+    if choice == "ffi" and not avail:
+        raise RuntimeError(
+            "likelihood_backend='ffi' requested, but the native XLA FFI library "
+            "for the active JAX backend is not built. Run: "
+            "python SMTI/src/native/build_native.py"
+        )
+    return "ffi" if avail else "jax"
+
+
 def _make_model(
     data: Dict[str, Any],
     has_pol: bool,
@@ -506,6 +538,8 @@ def _make_model(
     gamma_beta_prior: Tuple[float, float],
     delta_beta_prior: Tuple[float, float],
     amp_ratio_sigma_prior: float,
+    use_ffi: bool = False,
+    active: Optional[jax.Array] = None,
 ):
     """Build ``(logprior_fn, loglikelihood_fn)`` for ONE batch entry.
 
@@ -569,6 +603,44 @@ def _make_model(
             params["h"],
             params["sigma"],
         )
+
+        if use_ffi:
+            n_pol_act = data.get(
+                "n_pol_actual",
+                jnp.asarray(data["a_pol"].shape[0] if has_pol else 0, dtype=jnp.int32),
+            )
+            n_ar_act = data.get(
+                "n_ar_actual",
+                jnp.asarray(data["a1_ar"].shape[0] if has_ar else 0, dtype=jnp.int32),
+            )
+            act_flag = (
+                jnp.asarray(1, dtype=jnp.int32)
+                if active is None
+                else jnp.asarray(active, dtype=jnp.int32)
+            )
+            sigma_ar_val = (
+                params["sigma_amp_ratio"]
+                if has_ar
+                else jnp.asarray(1.0, dtype=mt6.dtype)
+            )
+            return ffi_loglikelihood(
+                mt6,
+                sigma_ar_val,
+                a_pol=data["a_pol"] if has_pol else None,
+                pol_mask=data["pol_mask"] if has_pol else None,
+                error_pol=data["error_pol"] if has_pol else None,
+                incorrect_prob=data["incorrect_prob"] if has_pol else None,
+                a1_ar=data["a1_ar"] if has_ar else None,
+                a2_ar=data["a2_ar"] if has_ar else None,
+                ar_mask=data["ar_mask"] if has_ar else None,
+                amp_ratio_obs=data["amp_ratio_obs"] if has_ar else None,
+                log_ratio_sigma=data["log_ratio_sigma"] if has_ar else None,
+                n_pol_actual=n_pol_act,
+                n_ar_actual=n_ar_act,
+                active=act_flag,
+                has_pol=has_pol,
+                has_ar=has_ar,
+            )
 
         log_lik = 0.0
 
@@ -680,6 +752,8 @@ def _build_smc(
     irmh_em_iters: int = 8,
     particles: Optional[Dict[str, Any]] = None,
     gmm_rng_key: Optional[jax.Array] = None,
+    use_ffi: bool = False,
+    active: Optional[jax.Array] = None,
 ):
     """Production SMC algorithm for one batch entry (traced under ``vmap``).
 
@@ -700,6 +774,8 @@ def _build_smc(
         gamma_beta_prior=gamma_beta_prior,
         delta_beta_prior=delta_beta_prior,
         amp_ratio_sigma_prior=amp_ratio_sigma_prior,
+        use_ffi=use_ffi,
+        active=active,
     )
 
     field_names = list(stds.keys())
@@ -805,6 +881,57 @@ def _sampler_state(state):
 # ---------------------------------------------------------------------------
 # batched driver (plan 3.4)
 # ---------------------------------------------------------------------------
+_INIT_PARTICLES_CACHE: Dict[Tuple, Callable] = {}
+
+
+@jax.jit
+def _split_keys(keys):
+    split_keys = jax.vmap(random.split)(keys)
+    return split_keys[:, 0], split_keys[:, 1]
+
+
+def _get_batched_init_particles(
+    has_ar: bool,
+    gamma_beta_prior: Tuple[float, float],
+    delta_beta_prior: Tuple[float, float],
+    amp_ratio_sigma_prior: float,
+    num_particles: int,
+    dtype,
+) -> Callable:
+    """Cached jitted ``(seeds_uint32[B],) -> (particles[B, P], run_keys[B])``."""
+    key = (
+        bool(has_ar),
+        tuple(float(v) for v in gamma_beta_prior),
+        tuple(float(v) for v in delta_beta_prior),
+        float(amp_ratio_sigma_prior),
+        int(num_particles),
+        str(jnp.dtype(dtype)),
+    )
+    cached = _INIT_PARTICLES_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    init_particle = _make_init_particle(
+        has_ar=bool(has_ar),
+        gamma_beta_prior=tuple(float(v) for v in gamma_beta_prior),
+        delta_beta_prior=tuple(float(v) for v in delta_beta_prior),
+        amp_ratio_sigma_prior=float(amp_ratio_sigma_prior),
+    )
+    n_p = int(num_particles)
+
+    def _one_entry(seed):
+        k = random.PRNGKey(seed)
+        k, init_key = random.split(k)
+        init_keys = random.split(init_key, n_p)
+        particles = jax.vmap(init_particle)(init_keys)
+        particles = jax.tree.map(lambda x: x.astype(dtype), particles)
+        return particles, k
+
+    fn = jax.jit(jax.vmap(_one_entry))
+    _INIT_PARTICLES_CACHE[key] = fn
+    return fn
+
+
 def _initial_particles(
     init_particle: Callable, seeds: Sequence[int], num_particles: int, dtype
 ):
@@ -816,31 +943,33 @@ def _initial_particles(
     particles its unbatched twin would.  The leftover ``key`` per entry is
     returned and drives that entry's SMC stages.
     """
-    per_entry = []
-    run_keys = []
-    for seed in seeds:
-        key = random.PRNGKey(int(seed))
-        key, init_key = random.split(key)
-        init_keys = random.split(init_key, num_particles)
+    seeds_arr = jnp.asarray([int(s) for s in seeds], dtype=jnp.uint32)
+    n_p = int(num_particles)
+
+    def _one_entry(seed):
+        k = random.PRNGKey(seed)
+        k, init_key = random.split(k)
+        init_keys = random.split(init_key, n_p)
         particles = jax.vmap(init_particle)(init_keys)
-        per_entry.append(jax.tree.map(lambda x: x.astype(dtype), particles))
-        run_keys.append(key)
-    stacked = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *per_entry)
-    return stacked, jnp.stack(run_keys, axis=0)
+        particles = jax.tree.map(lambda x: x.astype(dtype), particles)
+        return particles, k
+
+    return jax.vmap(_one_entry)(seeds_arr)
 
 
-#: Cache of jitted (init, step, read_back) triples.  ``jax.jit`` caches on the
-#: *function object*, so building fresh closures per call -- as the first
-#: implementation did -- recompiled the whole XLA program on every
+#: Cache of jitted (init, step, read_back, eval_final) tuples.  ``jax.jit``
+#: caches on the *function object*, so building fresh closures per call -- as
+#: the first implementation did -- recompiled the whole XLA program on every
 #: :func:`run_batched` call even for identical shapes and configuration
 #: (~21 s per fp32 program on an A40).  The closures depend only on the
 #: quantities in the key below; data, stds, keys and particles are arguments.
-_PROGRAM_CACHE: Dict[Tuple, Tuple[Callable, Callable, Callable]] = {}
+_PROGRAM_CACHE: Dict[Tuple, Tuple[Callable, Callable, Callable, Callable]] = {}
 
 
 def clear_program_cache() -> None:
     """Drop the cached jitted batched programs (frees their XLA executables)."""
     _PROGRAM_CACHE.clear()
+    _INIT_PARTICLES_CACHE.clear()
 
 
 def _hashable(value):
@@ -869,10 +998,10 @@ def _batched_programs(smc_kwargs: Dict[str, Any]):
             data, stds_e, particles=parts, gmm_rng_key=gmm_key, **smc_kwargs
         ).init(parts)
 
-    def step_fn(data, stds_e, key_, state):
-        return _build_smc(data, stds_e, particles=None, **smc_kwargs).step(
-            key_, state
-        )
+    def step_fn(data, stds_e, key_, state, active_e):
+        return _build_smc(
+            data, stds_e, particles=None, active=active_e, **smc_kwargs
+        ).step(key_, state)
 
     @jax.jit
     def read_back(state, info):
@@ -887,10 +1016,38 @@ def _batched_programs(smc_kwargs: Dict[str, Any]):
             acc = jnp.mean(jnp.reshape(acc, (lam.shape[0], -1)), axis=-1)
         return lam, ess, acc
 
+    has_pol = bool(smc_kwargs["has_pol"])
+    has_ar = bool(smc_kwargs["has_ar"])
+    gamma_beta_prior = smc_kwargs["gamma_beta_prior"]
+    delta_beta_prior = smc_kwargs["delta_beta_prior"]
+    amp_ratio_sigma_prior = smc_kwargs["amp_ratio_sigma_prior"]
+    use_ffi = bool(smc_kwargs.get("use_ffi", False))
+    unconstrained_to_params = _make_unconstrained_to_params(has_ar)
+
+    def _eval_final_one(data_one, particles_one):
+        _lp, loglikelihood_fn = _make_model(
+            data_one,
+            has_pol=has_pol,
+            has_ar=has_ar,
+            gamma_beta_prior=gamma_beta_prior,
+            delta_beta_prior=delta_beta_prior,
+            amp_ratio_sigma_prior=amp_ratio_sigma_prior,
+            use_ffi=use_ffi,
+        )
+        del _lp
+        return jax.vmap(loglikelihood_fn)(particles_one)
+
+    @jax.jit
+    def eval_final(data_b, particles_b):
+        params = unconstrained_to_params(particles_b)
+        ln_p = jax.vmap(_eval_final_one)(data_b, particles_b)
+        return params, ln_p
+
     programs = (
         jax.jit(jax.vmap(init_fn, in_axes=(0, 0, 0, 0))),
-        jax.jit(jax.vmap(step_fn, in_axes=(0, 0, 0, 0))),
+        jax.jit(jax.vmap(step_fn, in_axes=(0, 0, 0, 0, 0))),
         read_back,
+        eval_final,
     )
     _PROGRAM_CACHE[key] = programs
     return programs
@@ -923,14 +1080,15 @@ def _run_bucket(
     dtype,
     progress: Callable[[str], None],
     label: str,
+    use_ffi: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run one bucket to completion as a single vmapped XLA program.
 
     Entries are *frozen* the moment they finish: once an entry reaches
     ``lambda >= 1``, trips the tempering-stall guard, or produces a non-finite
-    lambda, its slice of the SMC state stops being updated (the vmapped step
-    still runs for it -- masking the work away would need a different program --
-    but its result is discarded and the previous state is kept).  Consequences:
+    lambda, its slice of the SMC state stops being updated (with ``use_ffi``,
+    finished entries also exit the native likelihood kernel immediately).
+    Consequences:
 
     * a finished entry is bit-identical to its unbatched twin regardless of what
       else shares the bucket (no extra lambda=1 rejuvenation stages);
@@ -943,19 +1101,28 @@ def _run_bucket(
     B = bucket.size
     P = int(inv.num_particles)
     has_pol, has_ar = bucket.has_pol, bucket.has_ar
+    use_ffi_eff = bool(bucket.use_ffi if use_ffi is None else use_ffi)
     fields = FIELDS_AR if has_ar else FIELDS_NO_AR
 
-    data_b = {k: jnp.asarray(v, dtype=dtype) for k, v in bucket.data.items()}
+    data_b = {
+        k: (
+            jnp.asarray(v, dtype=jnp.int32)
+            if k in ("n_pol_actual", "n_ar_actual")
+            else jnp.asarray(v, dtype=dtype)
+        )
+        for k, v in bucket.data.items()
+    }
 
-    init_particle = _make_init_particle(
+    init_fn_cached = _get_batched_init_particles(
         has_ar=has_ar,
         gamma_beta_prior=inv.gamma_beta_prior,
         delta_beta_prior=inv.delta_beta_prior,
         amp_ratio_sigma_prior=inv.amp_ratio_sigma_prior,
+        num_particles=P,
+        dtype=dtype,
     )
-    particles, run_keys = _initial_particles(
-        init_particle, [e.seed for e in bucket.entries], P, dtype
-    )
+    seeds_u32 = jnp.asarray([int(e.seed) for e in bucket.entries], dtype=jnp.uint32)
+    particles, run_keys = init_fn_cached(seeds_u32)
     # Per-entry init stds stay TRACED (B,) arrays -- no float() on tracers.
     stds = {name: jnp.std(particles[name], axis=-1) for name in fields}
 
@@ -972,13 +1139,14 @@ def _run_bucket(
         irmh_n_components=int(getattr(inv, "irmh_n_components", 3)),
         irmh_steps=int(getattr(inv, "irmh_steps", 1)),
         irmh_em_iters=int(getattr(inv, "irmh_em_iters", 8)),
+        use_ffi=use_ffi_eff,
     )
-    batched_init, batched_step, read_back = _batched_programs(smc_kwargs)
+    batched_init, batched_step, read_back, eval_final = _batched_programs(smc_kwargs)
 
     # Stage-0 GMM EM-init key, derived per entry exactly like the unbatched
     # worker (``PRNGKey(self.random_seed ^ 0xA11CE)`` with the chain seed).
-    gmm_keys = jnp.stack(
-        [random.PRNGKey(int(e.seed) ^ 0xA11CE) for e in bucket.entries]
+    gmm_keys = jax.vmap(random.PRNGKey)(
+        jnp.asarray([int(e.seed) ^ 0xA11CE for e in bucket.entries], dtype=jnp.uint32)
     )
 
     t0 = time.time()
@@ -998,10 +1166,10 @@ def _run_bucket(
     for stage in range(int(inv.max_smc_iterations)):
         if bool(np.all(done)):
             break
-        split_keys = jax.vmap(random.split)(keys)
-        keys, sub = split_keys[:, 0], split_keys[:, 1]
+        keys, sub = _split_keys(keys)
         prev_state = state
-        state, info = batched_step(data_b, stds, sub, state)
+        active_b = jnp.asarray(~done, dtype=jnp.int32)
+        state, info = batched_step(data_b, stds, sub, state, active_b)
         lam_new, ess, acc = read_back(state, info)
         del info
         lam_new = np.asarray(lam_new, dtype=np.float64)
@@ -1061,28 +1229,10 @@ def _run_bucket(
     )
 
     final = _sampler_state(state)
-    unconstrained_to_params = _make_unconstrained_to_params(has_ar)
-    params = unconstrained_to_params(final.particles)
+    params, ln_p_dev = eval_final(data_b, final.particles)
     params_np = {k: np.asarray(v, dtype=np.float64) for k, v in params.items()}
     weights_np = np.asarray(final.weights, dtype=np.float64)
-
-    # Per-sample data log-likelihood under the same model used for SMC.
-    # Vmap over batch entries, then over particles within each entry.
-    def _ll_one_entry(data_one, particles_one):
-        _logprior, loglikelihood_fn = _make_model(
-            data_one,
-            has_pol=has_pol,
-            has_ar=has_ar,
-            gamma_beta_prior=tuple(float(v) for v in inv.gamma_beta_prior),
-            delta_beta_prior=tuple(float(v) for v in inv.delta_beta_prior),
-            amp_ratio_sigma_prior=float(inv.amp_ratio_sigma_prior),
-        )
-        del _logprior
-        return jax.vmap(loglikelihood_fn)(particles_one)
-
-    ln_p_np = np.asarray(
-        jax.vmap(_ll_one_entry)(data_b, final.particles), dtype=np.float64
-    )
+    ln_p_np = np.asarray(ln_p_dev, dtype=np.float64)
 
     return {
         "params": params_np,
@@ -1220,6 +1370,7 @@ def run_batched(
     on_bucket_error: str = "skip",
     return_failures: bool = False,
     per_event_seeds: bool = False,
+    likelihood_backend: Optional[str] = None,
 ):
     """Invert many events at once as bucketed, vmapped SMC programs.
 
@@ -1298,6 +1449,9 @@ def run_batched(
             "and before any array is created (see module docstring)."
         )
 
+    resolved_backend = _resolve_likelihood_backend(likelihood_backend)
+    use_ffi = resolved_backend == "ffi"
+
     buckets = prepare_batch(
         inv, events, pad_multiple=pad_multiple, per_event_seeds=per_event_seeds
     )
@@ -1314,6 +1468,7 @@ def run_batched(
             f"N_ar={bucket.n_ar} B={bucket.size}{pad_note}]"
         )
         try:
+            bucket.use_ffi = use_ffi
             out = _run_bucket(inv, bucket, dtype, emit, label)
         except Exception as exc:  # noqa: BLE001 - isolate one bucket's failure
             reason = f"{type(exc).__name__}: {exc}"

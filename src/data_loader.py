@@ -66,9 +66,12 @@ def _combine_ratio_errors(num_row, den_row, max_err):
     den_frac = min(max_err, float(np.sqrt(den_frac ** 2 + half_band_var)))
     return num_frac, den_frac
 
+_TAUP_MODEL_CACHE: dict[str, TauPyModel] = {}
+
+
 def get_taup_model(velocity_model_path=None):
     """
-    Load or build the TauP model.
+    Load or build the TauP model (cached per resolved .npz path).
     """
     if velocity_model_path is None:
         # Default to forge.tvel in the project root or similar if not specified
@@ -78,17 +81,26 @@ def get_taup_model(velocity_model_path=None):
         velocity_model_path = "/home/a-mohamdi/Projects/MTfit/MTfit/SMCMTI/forge.tvel"
 
     model_name = os.path.splitext(os.path.basename(velocity_model_path))[0]
-    
+
     # Check if .npz already exists
-    npz_path = os.path.join(os.path.dirname(velocity_model_path), f"{model_name}.npz")
-    
+    npz_path = os.path.abspath(
+        os.path.join(os.path.dirname(velocity_model_path), f"{model_name}.npz")
+    )
+    cached = _TAUP_MODEL_CACHE.get(npz_path)
+    if cached is not None:
+        return cached
+
     if os.path.exists(npz_path):
-        return TauPyModel(model=npz_path)
-    
+        model = TauPyModel(model=npz_path)
+        _TAUP_MODEL_CACHE[npz_path] = model
+        return model
+
     # If not, try to build it (might require write permissions)
     try:
         build_taup_model(velocity_model_path, output_folder=os.path.dirname(velocity_model_path))
-        return TauPyModel(model=npz_path)
+        model = TauPyModel(model=npz_path)
+        _TAUP_MODEL_CACHE[npz_path] = model
+        return model
     except Exception as e:
         print(f"Warning: Could not build TauP model from {velocity_model_path}: {e}")
         # Fallback to standard iasp91 or raise
@@ -103,15 +115,17 @@ def read_data(
     min_svpl_score=0.6,
     p_polarity_phase="Pz",
     inversion_options=None,
-    velocity_model_path="/home/a-mohamdi/Projects/MTfit/MTfit/SMCMTI/forge.tvel"
+    velocity_model_path="/home/a-mohamdi/Projects/MTfit/MTfit/SMCMTI/forge.tvel",
+    compute_geometry=True,
+    df=None,
 ):
     """
     Read data.dat file and prepare input dictionary for MT inversion.
     
     Parameters
     ----------
-    data_path : str
-        Path to data.dat file.
+    data_path : str or None
+        Path to data.dat file (ignored when ``df`` is provided).
     min_p_phase_score : float
         Minimum phase score for P-wave amplitude measurements.
     min_s_phase_score : float
@@ -129,35 +143,47 @@ def read_data(
         If None, all available keys are returned.
     velocity_model_path : str
         Path to the .tvel or .npz velocity model file for TauP.
+    compute_geometry : bool, default True
+        When False, skip 1D ObsPy TauP ray-tracing and geodesic azimuth
+        computation and fill ``Azimuth`` / ``TakeOffAngle`` with ``NaN``
+        placeholders (for workflows that immediately inject precomputed 3D
+        ray angles).
+    df : pandas.DataFrame, optional
+        Pre-loaded / pre-filtered DataFrame; avoids writing and re-reading a
+        temporary TSV file.
 
     Returns
     -------
     dict
         Dictionary containing formatted data for inversion.
     """
-    
-    if not os.path.exists(data_path):
-        raise FileNotFoundError(f"Data file not found: {data_path}")
+    if df is None:
+        if not os.path.exists(data_path):
+            raise FileNotFoundError(f"Data file not found: {data_path}")
 
-    # Load data
-    try:
-        df = pd.read_csv(data_path, sep="\t")
-    except Exception:
-        # Try whitespace if tab fails
-        df = pd.read_csv(data_path, delim_whitespace=True)
+        # Load data
+        try:
+            df = pd.read_csv(data_path, sep="\t")
+        except Exception:
+            # Try whitespace if tab fails
+            df = pd.read_csv(data_path, delim_whitespace=True)
 
     # Required columns check
     required_cols = [
-        'station_id', 'phase_type', 'phase_polarity', 'phase_score', 
-        'phase_amplitude', 'latitude_pick', 'longitude_pick', 'depth_km_pick',
-        'latitude_station', 'longitude_station', 'depth_km_station'
+        'station_id', 'phase_type', 'phase_polarity', 'phase_score',
+        'phase_amplitude',
     ]
+    if compute_geometry:
+        required_cols.extend([
+            'latitude_pick', 'longitude_pick', 'depth_km_pick',
+            'latitude_station', 'longitude_station', 'depth_km_station',
+        ])
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns in data.dat: {missing}")
 
-    # Initialize TauP
-    taup_model = get_taup_model(velocity_model_path)
+    # Initialize TauP only when 1D geometry is requested
+    taup_model = get_taup_model(velocity_model_path) if compute_geometry else None
 
     # Initialize containers
     data_dict = {}
@@ -168,6 +194,8 @@ def read_data(
     station_geom_cache = {}
 
     def get_geom(row):
+        if not compute_geometry:
+            return np.nan, np.nan
         sta_id = row['station_id']
         if sta_id in station_geom_cache:
             return station_geom_cache[sta_id]
@@ -227,9 +255,6 @@ def read_data(
     # Use Pz for P-polarity if requested, else P
     # Use Sh for SH, Sv for SV
     
-    # We need to process station by station
-    stations = df['station_id'].unique()
-    
     # Lists to accumulate results
     pol_data = {
         'PPolarity': {'names': [], 'az': [], 'to': [], 'val': [], 'err': []},
@@ -253,9 +278,7 @@ def read_data(
     MAX_SV_POL_ERR = 0.99
     MAX_RATIO_ERR = 0.99
 
-    for station in stations:
-        # if station.startswith("CP.C1"):continue
-        rows = df[df['station_id'] == station]
+    for station, rows in df.groupby('station_id', sort=False):
         
         # --- Polarity ---
         # P Polarity
